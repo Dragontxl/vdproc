@@ -18,10 +18,19 @@ LOG_FILE="/tmp/generate-shots.log"
 exec 1> >(tee -a "$LOG_FILE")
 exec 2>&1
 
-if [ -z "$AI_API_KEY" ]; then
-    echo "Error: AI_API_KEY not set"
+# Hugging Face Space 调用凭证：HF_TOKENS 支持多个 token（换行/逗号/分号/空格分隔），兼容单个 HF_TOKEN
+HF_TOKENS="${HF_TOKENS:-${HF_TOKEN:-}}"
+if [ -z "${HF_TOKENS//[[:space:]]/}" ]; then
+    echo "Error: HF_TOKENS not set (provide one or more Hugging Face tokens)"
     exit 1
 fi
+HF_TOKEN_COUNT=$(printf '%s\n' "$HF_TOKENS" | tr ',; \t\r' '\n\n\n\n\n' | sed '/^$/d' | sort -u | wc -l | tr -d ' ')
+if [ "${HF_TOKEN_COUNT:-0}" -eq 0 ]; then
+    echo "Error: HF_TOKENS contains no usable token"
+    exit 1
+fi
+export HF_TOKENS
+echo "HF tokens available: $HF_TOKEN_COUNT (values hidden)"
 
 echo "Downloading analysis result..."
 aws s3 cp "s3://$R2_BUCKET_NAME/${TASK_ID}/analysis_result.json" "./analysis_result.json" \
@@ -44,29 +53,14 @@ aws s3 sync "s3://$R2_BUCKET_NAME/${TASK_ID}/voice-over" "./voice-over" \
 REUSE_EXISTING_SHOTS=${REUSE_EXISTING_SHOTS:-true}
 echo "REUSE_EXISTING_SHOTS=$REUSE_EXISTING_SHOTS"
 
-echo "DEBUG: AI_ACCOUNTS raw value: ${AI_ACCOUNTS:0:200}"
-echo "DEBUG: AI_ACCOUNTS length: ${#AI_ACCOUNTS}"
-
-ACCOUNT_COUNT=0
-if [ -n "$AI_ACCOUNTS" ]; then
-    echo "DEBUG: AI_ACCOUNTS before filter: $AI_ACCOUNTS"
-    AI_ACCOUNTS=$(echo "$AI_ACCOUNTS" | jq -c '[.[] | select(.api_type == "video")]')
-    ACCOUNT_COUNT=$(echo "$AI_ACCOUNTS" | jq -r '. | length')
-    echo "DEBUG: AI_ACCOUNTS after filter: $AI_ACCOUNTS"
-    echo "DEBUG: ACCOUNT_COUNT after filter: $ACCOUNT_COUNT"
-fi
-
-if [ "$ACCOUNT_COUNT" -eq 0 ]; then
-    echo "Error: No video-type AI accounts available"
-    echo "DEBUG: AI_API_KEY length: ${#AI_API_KEY}"
-    echo "DEBUG: AI_BASE_URL: $AI_BASE_URL"
-    exit 1
-fi
-
 MAX_CONCURRENT=${MAX_CONCURRENT:-2}
-EFFECTIVE_CONCURRENCY=$(( ACCOUNT_COUNT < MAX_CONCURRENT ? ACCOUNT_COUNT : MAX_CONCURRENT ))
+if [ -z "$MAX_CONCURRENT" ] || [ "$MAX_CONCURRENT" -lt 1 ] 2>/dev/null; then
+    MAX_CONCURRENT=2
+fi
+EFFECTIVE_CONCURRENCY=$(( HF_TOKEN_COUNT < MAX_CONCURRENT ? HF_TOKEN_COUNT : MAX_CONCURRENT ))
 
-echo "Available AI accounts: $ACCOUNT_COUNT"
+echo "Available HF tokens: $HF_TOKEN_COUNT"
+echo "HF Space: ${HF_SPACE_ID:-linoyts/LTX-2-3-First-Last-Frame}"
 echo "Max concurrent (from GitHub accounts): $MAX_CONCURRENT"
 echo "Effective concurrency: $EFFECTIVE_CONCURRENCY"
 
@@ -158,35 +152,37 @@ for round in $(seq 1 $MAX_ROUNDS); do
     export PENDING_INDICES
     export EFFECTIVE_CONCURRENCY
 
-    python3 << PYTHON_SCRIPT
+    python3 << 'PYTHON_SCRIPT'
 import json
 import os
 import sys
 import time
+import re
+import shutil
+import inspect
 import urllib.request
 import urllib.error
 import ssl
 import threading
 import random
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from urllib.parse import urlparse, quote
 
 ssl._create_default_https_context = ssl._create_unverified_context
 
+
 task_id = os.environ.get('TASK_ID')
-ai_accounts_json = os.environ.get('AI_ACCOUNTS', '').strip() or '[]'
 pending_indices_str = os.environ.get('PENDING_INDICES', '')
+
+try:
+    from gradio_client import Client, handle_file
+except ImportError as e:
+    print(f"FATAL: gradio_client is not installed: {e}")
+    sys.exit(1)
 
 with open('./analysis_result.json', 'r') as f:
     result = json.load(f)
 
 storyboards = result.get('storyboards', [])
-accounts = json.loads(ai_accounts_json)
-
-video_accounts = [acc for acc in accounts if acc.get('api_type', 'video') == 'video']
-if video_accounts:
-    accounts = video_accounts
-    print(f"  Filtered to {len(accounts)} video-type AI accounts")
 
 if pending_indices_str:
     pending_indices = [int(x) for x in pending_indices_str.split(',') if x.strip()]
@@ -202,19 +198,103 @@ def parse_time(time_str):
     ms = int(s_parts[1]) if len(s_parts) > 1 else 0
     return h * 3600 + m * 60 + s + ms / 1000
 
-bad_accounts = set()
-bad_accounts_lock = threading.Lock()
+raw_tokens = (os.environ.get('HF_TOKENS') or os.environ.get('HF_TOKEN') or '').strip()
+hf_tokens = []
+_seen_tokens = set()
+for _tok in re.split(r'[,;\s]+', raw_tokens):
+    _tok = _tok.strip()
+    if _tok and _tok not in _seen_tokens:
+        _seen_tokens.add(_tok)
+        hf_tokens.append(_tok)
+del _seen_tokens
+if not hf_tokens:
+    print("FATAL: no Hugging Face tokens found in HF_TOKENS/HF_TOKEN")
+    sys.exit(1)
 
-if accounts:
-    account_locks = [threading.Lock() for _ in range(len(accounts))]
-else:
-    account_locks = [threading.Lock()]
-last_create_ts = [0.0] * len(account_locks)
-CREATE_MIN_INTERVAL = float(os.environ.get('ACCOUNT_CREATE_INTERVAL', '60'))
-SERVER_BACKOFF_BASE = float(os.environ.get('SERVER_BACKOFF_BASE', '30'))
-SERVER_BACKOFF_MAX = float(os.environ.get('SERVER_BACKOFF_MAX', '300'))
+HF_SPACE_ID = os.environ.get('HF_SPACE_ID', '').strip() or 'linoyts/LTX-2-3-First-Last-Frame'
+try:
+    HF_VIDEO_WIDTH = int(os.environ.get('HF_VIDEO_WIDTH', '1280'))
+    HF_VIDEO_HEIGHT = int(os.environ.get('HF_VIDEO_HEIGHT', '704'))
+except ValueError:
+    HF_VIDEO_WIDTH, HF_VIDEO_HEIGHT = 1280, 704
+HF_VIDEO_SEED = int(os.environ.get('HF_VIDEO_SEED', '42'))
+HF_VIDEO_SEED_RANDOM = os.environ.get('HF_VIDEO_RANDOMIZE_SEED', 'false').lower() == 'true'
+HF_ENHANCE_PROMPT = os.environ.get('HF_ENHANCE_PROMPT', 'false').lower() == 'true'
 
-def generate_video(accounts_list, start_index, image_urls, prompt, shot_index, duration_seconds, output_fps):
+token_locks = [threading.Lock() for _ in hf_tokens]
+exhausted_tokens = set()
+exhausted_lock = threading.Lock()
+client_cache = [None] * len(hf_tokens)
+client_lock = threading.Lock()
+
+RETRY_MAX = int(os.environ.get('HF_RETRY_MAX', '3'))
+SERVER_BACKOFF_BASE = float(os.environ.get('HF_RETRY_BACKOFF_BASE', '20'))
+SERVER_BACKOFF_MAX = float(os.environ.get('HF_RETRY_BACKOFF_MAX', '120'))
+
+TOKEN_ERROR_MARKERS = (
+    'quota', 'zerogpu', 'exceeded your', '401', 'unauthorized', 'invalid token',
+    'token is invalid', 'invalid credentials', 'forbidden', '403', 'authenticate',
+)
+
+def _is_token_error(msg):
+    m = (msg or '').lower()
+    return any(k in m for k in TOKEN_ERROR_MARKERS)
+
+def _make_client(token):
+    kwargs = {'verbose': False}
+    try:
+        params = inspect.signature(Client.__init__).parameters
+    except (TypeError, ValueError):
+        params = {}
+    token_kw = next((name for name in ('token', 'hf_token') if name in params), None)
+    if token_kw:
+        kwargs[token_kw] = token
+    return Client(HF_SPACE_ID, **kwargs)
+
+def _get_client(idx):
+    with client_lock:
+        cached = client_cache[idx]
+    if cached is not None:
+        return cached
+    client = _make_client(hf_tokens[idx])
+    with client_lock:
+        client_cache[idx] = client
+    return client
+
+def _extract_video_path(res):
+    if res is None:
+        return None
+    if isinstance(res, str):
+        return res if os.path.isfile(res) else None
+    if isinstance(res, dict):
+        for key in ('video', 'path', 'value', 'name'):
+            found = _extract_video_path(res.get(key))
+            if found:
+                return found
+        return None
+    if isinstance(res, (list, tuple)):
+        return _extract_video_path(res[0]) if res else None
+    return None
+
+def _download_frame(url, local_path):
+    if os.path.exists(local_path) and os.path.getsize(local_path) > 0:
+        return True
+    os.makedirs(os.path.dirname(local_path), exist_ok=True)
+    for attempt in range(1, 4):
+        try:
+            req = urllib.request.Request(url, headers={'User-Agent': 'ai-video-processor/1.0'})
+            with urllib.request.urlopen(req, timeout=120) as resp, open(local_path, 'wb') as out:
+                shutil.copyfileobj(resp, out)
+            if os.path.exists(local_path) and os.path.getsize(local_path) > 0:
+                return True
+            print(f"  Frame download empty ({attempt}/3): {url}")
+        except Exception as e:
+            print(f"  Frame download failed ({attempt}/3): {str(e)}")
+        if attempt < 3:
+            time.sleep(3)
+    return False
+
+def generate_video(start_index, image_urls, prompt, shot_index, duration_seconds, output_fps):
     custom_prompt = os.environ.get('CUSTOM_PROMPT', '').strip()
     if custom_prompt:
         full_prompt = custom_prompt
@@ -222,213 +302,114 @@ def generate_video(accounts_list, start_index, image_urls, prompt, shot_index, d
     else:
         full_prompt = prompt
 
-    # Agnes Video 2.5：按 seconds（4-12 秒字符串）生成，keyframe 模式用 first_frame/last_frame，不能再传 num_frames/width/height
-    seconds = max(4, round(duration_seconds))
-    if seconds > 12:
-        seconds = 12
+    # LTX-2-3-First-Last-Frame Space 的 duration 滑条范围是 1-10 秒
+    duration = max(1.0, min(10.0, float(duration_seconds or 1.0)))
+    duration = round(duration, 2)
 
     first_frame_url = image_urls[0] if len(image_urls) > 0 else ''
-    last_frame_url = image_urls[1] if len(image_urls) > 1 else ''
+    last_frame_url = image_urls[1] if len(image_urls) > 1 else first_frame_url
+    if not first_frame_url:
+        print(f"  Shot {shot_index}: Error: missing first frame URL")
+        return None
 
-    request_body = {
-        'model': 'agnes-video-2.5-flash',
-        'prompt': full_prompt,
-        'mode': 'keyframe',
-        'seconds': str(seconds),
-        'size': os.environ.get('VIDEO_SIZE', '720P'),
-        'aspect_ratio': os.environ.get('ASPECT_RATIO', '16:9'),
-    }
-    if first_frame_url:
-        request_body['first_frame'] = first_frame_url
+    input_dir = f'./input_frames/shot_{shot_index}'
+    first_local = os.path.join(input_dir, 'first.png')
+    last_local = os.path.join(input_dir, 'last.png')
+    if not _download_frame(first_frame_url, first_local):
+        print(f"  Shot {shot_index}: Failed to download first frame")
+        return None
     if last_frame_url:
-        request_body['last_frame'] = last_frame_url
+        if not _download_frame(last_frame_url, last_local):
+            print(f"  Shot {shot_index}: Failed to download last frame, falling back to first frame")
+            last_local = first_local
+    else:
+        last_local = first_local
 
-    print(f"  Shot {shot_index}: Duration: {duration_seconds:.3f}s -> requested seconds: {seconds}")
+    print(f"  Shot {shot_index}: Duration: {duration_seconds:.3f}s -> HF duration: {duration}s")
+    print(f"  Shot {shot_index}: Output size: {HF_VIDEO_WIDTH}x{HF_VIDEO_HEIGHT}, seed={HF_VIDEO_SEED}")
     print(f"  Shot {shot_index}: Prompt length: {len(full_prompt)} characters")
     print(f"  Shot {shot_index}: Prompt preview (first 500 chars): {full_prompt[:500]}...")
-    print(f"  Shot {shot_index}: Request body keys: {list(request_body.keys())}")
     print(f"  Shot {shot_index}: first_frame set: {bool(first_frame_url)}, last_frame set: {bool(last_frame_url)}")
 
-    max_retries = 3
-    retry_delay = 10
+    n = len(hf_tokens)
+    candidates = [(start_index + offset) % n for offset in range(n)]
+    tried_tokens = set()
 
-    candidates = []
-    if accounts_list:
-        for offset in range(len(accounts_list)):
-            idx = (start_index + offset) % len(accounts_list)
-            with bad_accounts_lock:
-                if idx not in bad_accounts:
-                    candidates.append(idx)
-    if not candidates:
-        for offset in range(len(accounts_list) if accounts_list else 1):
-            candidates.append(offset)
-
-    for cand_idx in candidates:
-        lock = account_locks[cand_idx] if cand_idx < len(account_locks) else account_locks[0]
-        with lock:
-            if accounts_list:
-                account = accounts_list[cand_idx]
-                api_key = account.get('api_key_encrypted', '').strip()
-                base_url = account.get('base_url', '').strip()
-                model_override = os.environ.get('VIDEO_MODEL', '').strip()
-                model_name = (model_override or account.get('model_name') or 'agnes-video-2.5-flash').strip()
-                account_alias = account.get('account_alias', '')
-                
-                if not base_url:
-                    base_url = 'https://apihub.agnes-ai.com/v1/videos'
-                elif '/v1/videos' not in base_url:
-                    parsed = urlparse(base_url)
-                    base_url = f"{parsed.scheme}://{parsed.netloc}/v1/videos"
-                
-                print(f"  Shot {shot_index}: Using AI account index {cand_idx} (alias: {account_alias})")
-            else:
-                print(f"  Shot {shot_index}: Error: No AI accounts available")
-                return None
-
-            if not base_url.startswith('http'):
-                base_url = 'https://' + base_url
-
-            request_body['model'] = model_name
-            json_data = json.dumps(request_body, ensure_ascii=False).encode('utf-8')
-
-            headers = {
-                'Content-Type': 'application/json',
-                'Authorization': 'Bearer ' + api_key
-            }
-
-            db_account_id = account.get('id') if accounts_list else 'default'
-            print(f"  Shot {shot_index}: Using AI account index {cand_idx} (db_id={db_account_id}, model={model_name}, URL={base_url})")
-
-            task_id_result = None
-            video_id_result = None
-            auth_failed = False
-
-            for attempt in range(max_retries):
-                try:
-                    print(f"  Shot {shot_index}: Attempt {attempt+1}/{max_retries} - URL: {base_url}")
-                    if accounts_list:
-                        # 按账号限速：距该账号上一次 create 不足 ACCOUNT_CREATE_INTERVAL 秒则等待
-                        elapsed = time.time() - last_create_ts[cand_idx]
-                        if elapsed < CREATE_MIN_INTERVAL:
-                            wait = CREATE_MIN_INTERVAL - elapsed
-                            print(f"  Shot {shot_index}: account idx {cand_idx} 限速冷却中，等待 {wait:.0f}s")
-                            time.sleep(wait)
-                        last_create_ts[cand_idx] = time.time()
-                    req = urllib.request.Request(base_url, data=json_data, headers=headers, method='POST')
-                    resp = urllib.request.urlopen(req, timeout=300)
-                    resp_body = resp.read().decode('utf-8')
-                    resp_data = json.loads(resp_body)
-
-                    print(f"  Shot {shot_index}: Attempt {attempt+1}/{max_retries} - HTTP 200")
-                    print(f"  Shot {shot_index}: Response: {resp_body[:500]}...")
-
-                    task_id_result = resp_data.get('task_id') or resp_data.get('id') or resp_data.get('taskId')
-                    video_id_result = resp_data.get('video_id')
-
-                    if task_id_result:
-                        print(f"  Shot {shot_index}: Got task ID: {task_id_result}")
-                        if video_id_result:
-                            print(f"  Shot {shot_index}: Got video ID: {video_id_result}")
-                        break
-
-                except urllib.error.HTTPError as e:
-                    err_msg = f"HTTP Error {e.code}: {e.reason}"
-                    print(f"  Shot {shot_index}: Attempt {attempt+1}/{max_retries} failed: {err_msg}")
-                    if e.code == 401:
-                        auth_failed = True
-                        break
-                    if e.code == 429:
-                        # 限流，指数退避
-                        backoff = 30 * (attempt + 1)
-                        print(f"  Shot {shot_index}: 429 rate limited, waiting {backoff}s before retry...")
-                        time.sleep(backoff)
-                    elif 500 <= e.code < 600:
-                        # 上游过载（503/502/504 等）：更长指数退避 + 抖动，减少无效打点
-                        backoff = min(SERVER_BACKOFF_MAX, SERVER_BACKOFF_BASE * (2 ** attempt)) + random.uniform(0, 15)
-                        print(f"  Shot {shot_index}: server error {e.code}, waiting {backoff:.0f}s before retry...")
-                        time.sleep(backoff)
-                    elif attempt < max_retries - 1:
-                        time.sleep(retry_delay)
-                except Exception as e:
-                    print(f"  Shot {shot_index}: Attempt {attempt+1}/{max_retries} failed: {str(e)}")
-                    if attempt < max_retries - 1:
-                        time.sleep(retry_delay)
-
-            if auth_failed:
-                account_alias = accounts[cand_idx].get('account_alias', 'Unknown')
-                print(f"  Shot {shot_index}: Account [{account_alias}] (index {cand_idx}, db_id={db_account_id}) returned 401, marking as bad - please check this account")
-                with bad_accounts_lock:
-                    bad_accounts.add(cand_idx)
-                
-                import subprocess
-                callback_url = os.environ.get('CALLBACK_URL', '')
-                callback_secret = os.environ.get('CALLBACK_SECRET', '')
-                task_id_env = os.environ.get('TASK_ID', '')
-                if callback_url and task_id_env:
-                    try:
-                        subprocess.run([
-                            'curl', '-s', '--connect-timeout', '10', '--max-time', '30',
-                            '-X', 'POST', f"{callback_url}/account-error",
-                            '-H', 'Content-Type: application/json',
-                            '-H', f"X-Callback-Signature: {callback_secret}",
-                            '-d', f'{{"task_id":"{task_id_env}","account_id":{db_account_id},"error_type":"invalid_credentials","message":"Account returned 401"}}'
-                        ], check=False, capture_output=True)
-                    except Exception as e:
-                        print(f"  Shot {shot_index}: Failed to send account error callback: {str(e)}")
-                
-                continue
-
-            if not task_id_result:
-                print(f"  Shot {shot_index}: Failed to get task ID with account {cand_idx}, trying next account")
-                continue
-
-            print(f"  Shot {shot_index}: Polling for result...")
-            max_polls = 90
-            poll_interval = 10
-
-            query_id = video_id_result if video_id_result else task_id_result
-
-            # 根据官方文档，轮询URL格式: {domain}/agnesapi?video_id={video_id}
-            parsed_base = urlparse(base_url)
-            poll_base = f"{parsed_base.scheme}://{parsed_base.netloc}"
-
-            for poll_attempt in range(max_polls):
-                time.sleep(poll_interval)
-                try:
-                    poll_url = f"{poll_base}/agnesapi?video_id={quote(query_id)}&model_name={quote(model_name)}"
-                    req = urllib.request.Request(poll_url, headers={'Authorization': 'Bearer ' + api_key}, method='GET')
-                    resp = urllib.request.urlopen(req, timeout=30)
-                    resp_body = resp.read().decode('utf-8')
-                    resp_data = json.loads(resp_body)
-
-                    status = resp_data.get('status', '')
-                    progress = resp_data.get('progress', 0)
-                    print(f"  Shot {shot_index}: Poll {poll_attempt+1}/{max_polls} - Status: {status}, Progress: {progress}%")
-
-                    if status == 'completed':
-                        print(f"  Shot {shot_index}: Completed response: {resp_body[:2000]}")
-                        url = resp_data.get('url') or resp_data.get('remixed_from_video_id')
-                        if not url:
-                            metadata = resp_data.get('metadata', {})
-                            url = metadata.get('url') if isinstance(metadata, dict) else None
-                        if url:
-                            print(f"  Shot {shot_index}: Got video URL: {url}")
-                            return url
-                        print(f"  Shot {shot_index}: Task completed but no URL found")
-                        return None
-                    elif status in ['failed', 'error']:
-                        error_msg = resp_data.get('error', 'Unknown error')
-                        print(f"  Shot {shot_index}: Task failed: {error_msg}")
-                        return None
-
-                except Exception as e:
-                    print(f"  Shot {shot_index}: Poll {poll_attempt+1} failed: {str(e)}")
-
-            print(f"  Shot {shot_index}: Polling timeout")
+    while True:
+        with exhausted_lock:
+            unavailable = exhausted_tokens | tried_tokens
+        avail_order = [c for c in candidates if c not in unavailable]
+        if not avail_order:
+            print(f"  Shot {shot_index}: No usable HF tokens left (exhausted/tried)")
             return None
 
-    print(f"  Shot {shot_index}: All accounts exhausted")
-    return None
+        chosen = None
+        for c in avail_order:
+            if token_locks[c].acquire(blocking=False):
+                chosen = c
+                break
+        if chosen is None:
+            wait_c = avail_order[0]
+            token_locks[wait_c].acquire()
+            token_locks[wait_c].release()
+            continue
+
+        cand = chosen
+        lock = token_locks[cand]
+        try:
+            with exhausted_lock:
+                if cand in exhausted_tokens:
+                    continue
+            print(f"  Shot {shot_index}: Using HF token index {cand}/{n}")
+            result_path = None
+            token_dead = False
+            for attempt in range(RETRY_MAX):
+                try:
+                    client = _get_client(cand)
+                    print(f"  Shot {shot_index}: Attempt {attempt+1}/{RETRY_MAX} - calling HF Space {HF_SPACE_ID} /generate_video")
+                    res = client.predict(
+                        first_image=handle_file(first_local),
+                        last_image=handle_file(last_local),
+                        input_audio=None,
+                        prompt=full_prompt,
+                        duration=float(duration),
+                        enhance_prompt=HF_ENHANCE_PROMPT,
+                        seed=float(HF_VIDEO_SEED),
+                        randomize_seed=HF_VIDEO_SEED_RANDOM,
+                        height=int(HF_VIDEO_HEIGHT),
+                        width=int(HF_VIDEO_WIDTH),
+                        api_name='/generate_video',
+                    )
+                    result_path = _extract_video_path(res)
+                    if result_path:
+                        break
+                    print(f"  Shot {shot_index}: Attempt {attempt+1}/{RETRY_MAX} returned no video: {str(res)[:200]}")
+                    if attempt < RETRY_MAX - 1:
+                        backoff = min(SERVER_BACKOFF_MAX, SERVER_BACKOFF_BASE * (2 ** attempt)) + random.uniform(0, 5)
+                        print(f"  Shot {shot_index}: empty result, waiting {backoff:.0f}s before retry...")
+                        time.sleep(backoff)
+                except Exception as e:
+                    err = str(e)
+                    print(f"  Shot {shot_index}: Attempt {attempt+1}/{RETRY_MAX} failed: {err[:500]}")
+                    if _is_token_error(err):
+                        token_dead = True
+                        break
+                    if attempt < RETRY_MAX - 1:
+                        backoff = min(SERVER_BACKOFF_MAX, SERVER_BACKOFF_BASE * (2 ** attempt)) + random.uniform(0, 5)
+                        print(f"  Shot {shot_index}: transient error, waiting {backoff:.0f}s before retry...")
+                        time.sleep(backoff)
+            if result_path:
+                print(f"  Shot {shot_index}: HF Space returned video: {result_path}")
+                return result_path
+            if token_dead:
+                with exhausted_lock:
+                    exhausted_tokens.add(cand)
+                print(f"  Shot {shot_index}: HF token index {cand} exhausted/rejected (quota or auth), trying next token")
+                continue
+            tried_tokens.add(cand)
+            print(f"  Shot {shot_index}: HF token index {cand} failed after retries, trying next token")
+        finally:
+            lock.release()
 
 def notify_subtask_python(action, shot_index, status='', output_path='', error_msg=''):
     import subprocess
@@ -657,10 +638,10 @@ def process_shot(shot_index):
 说话人标注要求：人物对话里每个「说话人：台词」中冒号前面的部分是说话人标注，绝对不能朗读出来，只能朗读冒号后面的台词文本。
 对话要求：当人物对话为空时不要生成任何对话，也不要有对话的口型。"""
 
-    account_index = shot_index % len(accounts) if accounts else 0
+    token_index = shot_index % len(hf_tokens)
     output_fps = int(os.environ.get('OUTPUT_FPS', 24))
 
-    print(f"Shot {shot_index}: Starting with AI account index {account_index}")
+    print(f"Shot {shot_index}: Starting with HF token index {token_index}")
     print(f"Shot {shot_index}: Duration: {duration:.3f}s, Target frames: {int(duration * output_fps)}")
 
     notify_subtask_python("update", shot_index, "PROCESSING")
@@ -690,15 +671,16 @@ def process_shot(shot_index):
                 return (shot_index, True)
 
     def gen_and_save(prompt_text, subdir):
-        url = generate_video(accounts if accounts else None, account_index, [first_frame_url, last_frame_url], prompt_text, shot_index, duration, output_fps)
-        if not url:
+        generated_path = generate_video(token_index, [first_frame_url, last_frame_url], prompt_text, shot_index, duration, output_fps)
+        if not generated_path:
             return False
         local = f'./{subdir}/shot_{shot_index}.mp4'
         os.makedirs(os.path.dirname(local), exist_ok=True)
         try:
-            urllib.request.urlretrieve(url, local)
+            if os.path.abspath(generated_path) != os.path.abspath(local):
+                shutil.copyfile(generated_path, local)
         except Exception as e:
-            print(f"Error downloading shot {shot_index} ({subdir}): {str(e)}")
+            print(f"Error copying generated shot {shot_index} ({subdir}): {str(e)}")
             return False
         if not upload_to_r2(local, shot_index, subdir):
             print(f"Error: upload to R2 failed for shot {shot_index} ({subdir})")
@@ -735,8 +717,9 @@ def process_shot(shot_index):
         return (shot_index, True)
 
 effective_concurrency = int(os.environ.get('EFFECTIVE_CONCURRENCY', '2'))
-max_workers = min(len(accounts) if accounts else 1, effective_concurrency)
-print(f"Starting concurrent shot generation with {max_workers} workers (effective concurrency: {effective_concurrency}, AI accounts: {len(accounts) if accounts else 1})...")
+token_count = len(hf_tokens)
+max_workers = max(1, min(token_count, effective_concurrency))
+print(f"Starting concurrent shot generation with {max_workers} workers (effective concurrency: {effective_concurrency}, HF tokens: {token_count}, space: {HF_SPACE_ID})...")
 
 round_success = 0
 round_failed = 0

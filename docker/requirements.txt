@@ -12,3 +12,5 @@ requests
 google-generativeai
 scikit-learn
 faster-whisper
+gradio_client==2.7.2
+huggingface-hub>=1.16.0,<2.0
