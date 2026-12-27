@@ -613,11 +613,22 @@ def process_shot(shot_index):
             if not res:
                 continue
             speaker_name, text, off_screen = res
-            line = f"{speaker_name}：{text}"
-            if d.get('continues_from_prev'):
-                line = "（承接上一分镜，本句在片段开始时已在进行中）" + line
-            if d.get('continues_next'):
-                line = line + "（本句持续到片段结束仍未说完）"
+            # 台词只保留"说话人+声音提示+引号内台词"；承接说明等元信息不能进入提示词，
+            # 否则音视频模型会把提示词里的说明性文字也当成台词朗读出来。
+            voice = ''
+            role_id = d.get('speaker') if d.get('speaker') in char_map else None
+            if role_id is None:
+                for c in char_map.values():
+                    if c.get('name') == speaker_name:
+                        role_id = c.get('role_id')
+                        break
+            if role_id and char_map.get(role_id):
+                voice = (char_map[role_id].get('voice_timbre') or '').strip()
+            label = '旁白' if speaker_name == 'NARRATOR' else speaker_name
+            if voice:
+                line = f"{label}（声音：{voice}）：“{text}”"
+            else:
+                line = f"{label}：“{text}”"
             all_lines.append(line)
             if not off_screen:
                 on_lines.append(line)
@@ -627,16 +638,18 @@ def process_shot(shot_index):
     subtitles_all = "；".join(all_lines)
 
     def build_main_prompt(subtitles_str):
-        return f"""场景背景：{video_summary}，本片段是其中的一个分镜。
-角色描述：{'；'.join(character_descriptions)}
-镜头运动：固定机位。从首帧到尾帧的机位、拍摄角度、焦距、景别与构图必须完全保持一致，只允许人物自身的动作、表情和口型在两帧之间自然过渡，绝对禁止任何推拉摇移、镜头缩放、镜头旋转、镜头平移或拍摄距离变化。
-场景描述：{scene_desc}
-人物对话：{subtitles_str}
-关键帧要求：第1张图片为起始帧，第2张图片为结束帧；画面中只允许出现这两帧内已经存在的人物、物体和背景，绝对不要自行生成两帧之外多余的人物、物体或背景元素，也不要改变景别；背景与人物外观必须与首尾帧保持一致，只实现首帧到尾帧之间的平滑过渡。
-字幕要求：不要显示任何字幕，如果关键帧含有字幕，在生成片段时要去掉字幕。
-语言要求：人物对话必须严格按照提供的对话文本生成，包括文本内容、语种。如果对话文本是中文，则使用中文对话；如果对话文本是英文，则使用英文对话。人物必须与对话文本精确匹配，人物的口型必须与对话内容精确匹配。
-说话人标注要求：人物对话里每个「说话人：台词」中冒号前面的部分是说话人标注，绝对不能朗读出来，只能朗读冒号后面的台词文本。
-对话要求：当人物对话为空时不要生成任何对话，也不要有对话的口型。"""
+        if subtitles_str.strip():
+            dialogue_block = (
+                "只朗读下面引号内的台词，引号外的角色名、声音说明和本提示中的其他所有文字都绝对不要朗读，"
+                "也不要添加旁白、解说或额外台词；口型必须与引号内台词的发音和节奏精确同步。\n"
+                f"{subtitles_str}"
+            )
+        else:
+            dialogue_block = "本分镜没有任何台词：不要生成任何人声、说话声、旁白，也不要出现说话的口型，只保留环境音效。"
+        return f"""固定机位：从首帧到尾帧，机位、拍摄角度、焦距、景别与构图完全保持不变，绝对禁止推拉摇移、缩放、旋转或平移；只允许人物自身的动作、表情和口型在两帧之间自然过渡。
+画面范围：只允许出现首帧和尾帧中已经存在的人物、物体与背景，绝对不要新增多余人物、物体或背景，也不要改变人物外观和景别。
+画面文字：画面上不要出现任何文字、标题、数字或水印，台词只用声音表达，不要显示在画面上。
+{dialogue_block}"""
 
     token_index = shot_index % len(hf_tokens)
     output_fps = int(os.environ.get('OUTPUT_FPS', 24))
